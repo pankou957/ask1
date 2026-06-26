@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+# run_logging_system - builds and runs the server and N client processes
+# usage: ./run_logging_system PORT MAX_LOGS MAX_SLEEP N
+
+set -u
+
+if [ "$#" -ne 4 ]; then
+    echo "usage: $0 PORT MAX_LOGS MAX_SLEEP N" >&2
+    exit 1
+fi
+
+PORT=$1
+MAX_LOGS=$2
+MAX_SLEEP=$3
+N=$4
+
+is_positive_integer() {
+    [[ "$1" =~ ^[0-9]+$ ]] && [ "$1" -gt 0 ]
+}
+
+is_nonnegative_integer() {
+    [[ "$1" =~ ^[0-9]+$ ]]
+}
+
+if ! is_positive_integer "$PORT" || [ "$PORT" -gt 65535 ]; then
+    echo "error: PORT must be an integer from 1 to 65535" >&2
+    exit 1
+fi
+if ! is_positive_integer "$MAX_LOGS"; then
+    echo "error: MAX_LOGS must be a positive integer" >&2
+    exit 1
+fi
+if ! is_nonnegative_integer "$MAX_SLEEP"; then
+    echo "error: MAX_SLEEP must be a non-negative integer (milliseconds)" >&2
+    exit 1
+fi
+if ! is_positive_integer "$N"; then
+    echo "error: N must be a positive integer" >&2
+    exit 1
+fi
+
+# Build from source so the archive can be executed immediately after extraction.
+if ! make >/dev/null; then
+    echo "error: compilation failed" >&2
+    exit 1
+fi
+
+rm -f system_logs.txt master_output.log
+: > master_output.log
+
+SERVER_PID=""
+cleanup() {
+    if [ -n "$SERVER_PID" ] && kill -0 "$SERVER_PID" 2>/dev/null; then
+        kill -TERM "$SERVER_PID" 2>/dev/null || true
+        wait "$SERVER_PID" 2>/dev/null || true
+    fi
+}
+trap cleanup EXIT INT TERM
+
+echo "[run] starting server on port $PORT"
+./server "$PORT" "$MAX_LOGS" >> master_output.log 2>&1 &
+SERVER_PID=$!
+
+# Wait until the server has either started listening or terminated with an error.
+for _ in $(seq 1 50); do
+    if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+        echo "error: server failed to start; check master_output.log" >&2
+        exit 1
+    fi
+    if grep -q "\[server\] listening" master_output.log 2>/dev/null; then
+        break
+    fi
+    sleep 0.1
+done
+
+if ! grep -q "\[server\] listening" master_output.log 2>/dev/null; then
+    echo "error: server did not become ready; check master_output.log" >&2
+    exit 1
+fi
+
+echo "[run] launching $N clients"
+CLIENT_PIDS=()
+for ((i = 0; i < N; i++)); do
+    ./client 127.0.0.1 "$PORT" "$MAX_SLEEP" >> master_output.log 2>&1 &
+    CLIENT_PIDS+=("$!")
+done
+
+CLIENT_FAILURE=0
+for pid in "${CLIENT_PIDS[@]}"; do
+    if ! wait "$pid"; then
+        CLIENT_FAILURE=1
+    fi
+done
+
+if [ "$CLIENT_FAILURE" -ne 0 ]; then
+    echo "error: at least one client failed; check master_output.log" >&2
+    exit 1
+fi
+
+echo "[run] all clients were acknowledged by the server"
+
+# Graceful termination triggers the writer thread's final flush.
+kill -TERM "$SERVER_PID"
+if ! wait "$SERVER_PID"; then
+    echo "error: server terminated abnormally; check master_output.log" >&2
+    SERVER_PID=""
+    exit 1
+fi
+SERVER_PID=""
+
+EXPECTED=$((N * 50))
+ACTUAL=0
+if [ -f system_logs.txt ]; then
+    ACTUAL=$(wc -l < system_logs.txt)
+fi
+
+if [ "$ACTUAL" -ne "$EXPECTED" ]; then
+    echo "error: expected $EXPECTED logs but system_logs.txt contains $ACTUAL" >&2
+    exit 1
+fi
+
+echo "[run] success: $ACTUAL/$EXPECTED logs written"
+echo "[run] check system_logs.txt and master_output.log"
+trap - EXIT INT TERM
